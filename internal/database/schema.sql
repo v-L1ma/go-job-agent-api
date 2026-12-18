@@ -361,3 +361,39 @@ CREATE TABLE IF NOT EXISTS public."CvAnalyses" (
 create index IF not exists "IX_CvAnalyses_UserId_CreatedAt" on public."CvAnalyses" using btree ("UserId", "CreatedAt" DESC);
 
 CREATE EXTENSION IF NOT EXISTS unaccent;
+
+/*
+ * =====================================================================
+ * Índices para a listagem de vagas (GET /jobs)
+ * =====================================================================
+ * POR QUE NÃO HÁ ÍNDICE HNSW/IVFFLAT NOS EMBEDDINGS:
+ * O pgvector limita índices HNSW e IVFFlat a no máximo 2000 dimensões
+ * (erro 54000: "column cannot have more than 2000 dimensions for hnsw
+ * index"). Os embeddings do Gemini (gemini-embedding-001 /
+ * gemini-embedding-2) são gravados com 3072 dimensões — o default da API,
+ * ver GenerateEmbeddings em internal/services/gemini.go (sem
+ * OutputDimensionality). Portanto CREATE INDEX ... USING hnsw sobre
+ * "TitleEmbedding"/"DescriptionEmbedding" FALHA sempre neste banco.
+ *
+ * Consequência aceita: a busca por proximidade de cosseno (`<=>`) na query
+ * GetJobs (CTE candidates, overfetch LIMIT 1000) roda com sequential scan.
+ * É aceitável: uma distância de cosseno por linha é barata perto do gargalo
+ * antigo de CPU (to_tsvector+unaccent re-feitos por keyword/level).
+ *
+ * SE UM DIA os embeddings forem regerados com output_dimensionality <= 2000
+ * (ex.: 768), aí vale recriar os índices HNSW:
+ *   CREATE INDEX IF NOT EXISTS "IX_Jobs_TitleEmbedding"
+ *       ON public."Jobs" USING hnsw ("TitleEmbedding" vector_cosine_ops);
+ *   CREATE INDEX IF NOT EXISTS "IX_Jobs_DescriptionEmbedding"
+ *       ON public."Jobs" USING hnsw ("DescriptionEmbedding" vector_cosine_ops);
+ * ATENÇÃO: trocar a dimensionalidade exige re-sincronizar TODOS os
+ * embeddings — tanto "Jobs" (Title/Description) quanto
+ * "SearchQueries"."SearchQueryEmbedding" — porque o pgvector rejeita
+ * comparação (`<=>`) entre vetores de dimensões diferentes. Não crie o
+ * índice em colunas parcialmente migradas.
+ * =====================================================================
+ */
+
+-- Índice btree para o filtro exato de platform da listagem (e para acelerar
+-- o DISTINCT ON ("Platform","PlataformJobId") do dedupe interno da query).
+CREATE INDEX IF NOT EXISTS "IX_Jobs_Platform" ON public."Jobs" USING btree ("Platform");

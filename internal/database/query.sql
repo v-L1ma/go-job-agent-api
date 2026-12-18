@@ -1,10 +1,57 @@
 -- name: GetJobs :many
 
+/*
+ * =====================================================================
+ * GetJobs — listagem paginada de vagas com scoring híbrido.
+ *
+ * Estratégia de performance (a query original era O(tabela) com
+ * to_tsvector+unaccent re-feitos por keyword/level e SEM índice para a
+ * distância de cosseno):
+ *
+ * 1) search_config: embedding + keywords + levels da busca do usuário (1 linha).
+ * 2) jobs_deduped: o scraper externo re-insere a MESMA vaga a cada execução
+ *    (UUID novo, sem unicidade em ("Platform","PlataformJobId")). Usamos
+ *    DISTINCT ON para manter apenas a cópia MAIS RECENTE (CreatedAt DESC,
+ *    desempate por Id). O dedupe roda ANTES do overfetch de candidatos para
+ *    não gastar slots de candidato com duplicatas. Os filtros baratos
+ *    (platform/stack/company/NOT EXISTS de candidaturas) são aplicados aqui
+ *    para reduzir o volume dentro do DISTINCT ON; para "stack"/"company" a
+ *    cópia mantida é a mais recente que PASSA no filtro (para "Platform" o
+ *    resultado é idêntico ao de deduplicar antes, pois Platform faz parte da
+ *    chave de dedupe).
+ * 3) candidates: OVERFETCH — ordena os pré-candidatos pela distância de
+ *    cosseno no TÍTULO (`<=>`, cosine distance) com LIMIT 1000. No estado
+ *    atual essa ordenação roda com SEQUENTIAL SCAN: os embeddings do Gemini
+ *    têm 3072 dimensões e o pgvector limita índices HNSW/IVFFlat a 2000,
+ *    então não existe (nem pode existir) índice HNSW em "TitleEmbedding"
+ *    (ver schema.sql / migrations/001_jobs_indexes.sql). É aceitável: uma
+ *    distância de cosseno por linha é barata perto do gargalo antigo de
+ *    tsvector. SE um dia os embeddings forem regerados com dimensionalidade
+ *    <= 2000 (ex.: 768 — exige re-sincronizar Jobs E SearchQueries, pois o
+ *    pgvector rejeita `<=>` entre vetores de dimensões diferentes), aí vale
+ *    recriar o HNSW "IX_Jobs_TitleEmbedding" para acelerar este overfetch.
+ *    O score FINAL (híbrido) é reordenado depois, sobre esses candidatos.
+ *    Linhas sem TitleEmbedding têm distância NULL e, com ASC
+ *    (NULLS LAST), caem no fim do overfetch — aceitável: sem embedding não há
+ *    score semântico e o score de keyword/level sozinho vence no máximo 0.3.
+ * 4) jobs_normalized: pré-computa UMA VEZ POR LINHA os tsvector do título e
+ *    da descrição. Era o maior gargalo de CPU: a query antiga reexecutava
+ *    to_tsvector('simple', unaccent(...)) por CADA keyword e CADA level
+ *    (ex.: 5 keywords × 2 + 3 levels × 2 = 16 chamadas por vaga, cada uma
+ *    varrendo descrições de vários KB).
+ * 5) jobs_scored / final_jobs: scoring IDÊNTICO ao anterior — embedding
+ *    (70% título / 30% descrição), keyword (1.0 título / 0.4 descrição),
+ *    level (1.0 título / 0.3 descrição) e score final 0.7/0.2/0.1. A
+ *    semântica de PHRASE MATCH é preservada: tsquery pré-computado +
+ *    phraseto_tsquery apenas no termo curto (keyword/level).
+ * 6) SELECT final: apenas as colunas usadas pelo handler + "similarity"
+ *    (obrigatória para o cursor) — NUNCA TitleEmbedding /
+ *    DescriptionEmbedding / SearchQueryEmbedding / Keywords / Levels
+ *    (vários KB de I/O desperdiçado por linha no retorno anterior).
+ */
 WITH search_config AS (
     SELECT
-        sq."Id",
         sq."Keywords",
-        sq."Area",
         sq."Levels",
         sq."SearchQueryEmbedding"
     FROM "UserSearchQueries" usq
@@ -14,37 +61,38 @@ WITH search_config AS (
       AND sq."Active" = true
     LIMIT 1
 ),
-jobs_base AS (
-    SELECT
-        j.*,
-        sq."Keywords",
-        sq."Levels",
-        sq."SearchQueryEmbedding"
-
+jobs_deduped AS (
+    /*
+     * Dedupe de jobs re-scrapeadas: mesma ("Platform","PlataformJobId") →
+     * mantém a mais recente. DISTINCT ON exige que o ORDER BY comece pelas
+     * colunas da chave; "CreatedAt" DESC, "Id" DESC escolhe a cópia vencedora.
+     */
+    SELECT DISTINCT ON (j."Platform", j."PlataformJobId")
+        j."Id",
+        j."PlataformJobId",
+        j."Title",
+        j."Description",
+        j."Url",
+        j."IsApplied",
+        j."Status",
+        j."Active",
+        j."CreatedBy",
+        j."CreatedAt",
+        j."LastModifiedBy",
+        j."LastModifiedAt",
+        j."Platform",
+        j."Company",
+        j."TitleEmbedding",
+        j."DescriptionEmbedding"
     FROM "Jobs" j
-    CROSS JOIN search_config sq
-    WHERE NOT EXISTS (
-        SELECT 1
-        FROM "Applications" a
-        WHERE a."JobId" = j."Id"
-          AND a."UserId" = $1
-    )
-    AND NOT EXISTS (
-        SELECT 1
-        FROM "Applications" a
-        WHERE a."JobId" = j."Id"
-          AND a."Status" = 'closed'
-    )
-
-    AND (
+    WHERE (
         sqlc.narg('platform')::text IS NULL
         OR j."Platform" = sqlc.narg('platform')::text
     )
     /*
-     * Filtros de texto (case-insensitive) aplicados AQUI, na mesma CTE onde
-     * o "platform" já é filtrado — ou seja, ANTES da comparação do cursor
-     * (que acontece em final_jobs). Assim a paginação por cursor continua
-     * estável: o cursor sempre percorre o MESMO conjunto filtrado.
+     * Filtros de texto (case-insensitive) aplicados ANTES do overfetch e da
+     * comparação do cursor — a paginação por cursor continua estável porque o
+     * cursor sempre percorre o MESMO conjunto filtrado.
      *
      * "stack" casa com o TÍTULO da vaga (o rótulo da UI é "Cargo ou Stack").
      */
@@ -56,25 +104,111 @@ jobs_base AS (
         sqlc.narg('company')::text IS NULL
         OR j."Company" ILIKE '%' || sqlc.narg('company')::text || '%'
     )
+    AND NOT EXISTS (
+        SELECT 1
+        FROM "Applications" a
+        WHERE a."JobId" = j."Id"
+          AND a."UserId" = $1
+    )
+    AND NOT EXISTS (
+        SELECT 1
+        FROM "Applications" a
+        WHERE a."JobId" = j."Id"
+          AND a."Status" = 'closed'
+    )
+    ORDER BY j."Platform", j."PlataformJobId", j."CreatedAt" DESC, j."Id" DESC
+),
+candidates AS (
+    /*
+     * Overfetch de pré-candidatos por proximidade de cosseno no título.
+     * O LIMIT alto demais custa I/O; baixo demais descarta vagas que
+     * pontuariam bem no score híbrido (keyword/level podem resgatar vagas
+     * fora do top-N semântico puro). 1000 é o ponto de equilíbrio inicial.
+     *
+     * Esta ordenação por `<=>` roda com SEQUENTIAL SCAN (sem índice HNSW):
+     * os embeddings do Gemini têm 3072 dimensões e o pgvector limita
+     * HNSW/IVFFlat a 2000. Se um dia forem regerados com dimensionalidade
+     * <= 2000 (exige re-sincronizar Jobs e SearchQueries), recriar o índice
+     * HNSW em "TitleEmbedding" acelera este passo (ver schema.sql).
+     */
+    SELECT
+        d."Id",
+        d."PlataformJobId",
+        d."Title",
+        d."Description",
+        d."Url",
+        d."IsApplied",
+        d."Status",
+        d."Active",
+        d."CreatedBy",
+        d."CreatedAt",
+        d."LastModifiedBy",
+        d."LastModifiedAt",
+        d."Platform",
+        d."Company",
+        d."TitleEmbedding",
+        d."DescriptionEmbedding"
+    FROM jobs_deduped d
+    CROSS JOIN search_config sq
+    WHERE d."TitleEmbedding" IS NOT NULL
+    ORDER BY d."TitleEmbedding" <=> sq."SearchQueryEmbedding"
+    LIMIT 1000
+),
+jobs_normalized AS (
+    SELECT
+        c."Id",
+        c."PlataformJobId",
+        c."Title",
+        c."Description",
+        c."Url",
+        c."IsApplied",
+        c."Status",
+        c."Active",
+        c."CreatedBy",
+        c."CreatedAt",
+        c."LastModifiedBy",
+        c."LastModifiedAt",
+        c."Platform",
+        c."Company",
+        c."TitleEmbedding",
+        c."DescriptionEmbedding",
+        -- tsvector calculado UMA vez por linha (ver comentário no topo).
+        to_tsvector('simple', unaccent(COALESCE(c."Title", ''))) AS title_tsv,
+        to_tsvector('simple', unaccent(COALESCE(c."Description", ''))) AS desc_tsv
+    FROM candidates c
 ),
 jobs_scored AS (
     SELECT
-        jb.*,
+        n."Id",
+        n."PlataformJobId",
+        n."Title",
+        n."Description",
+        n."Url",
+        n."IsApplied",
+        n."Status",
+        n."Active",
+        n."CreatedBy",
+        n."CreatedAt",
+        n."LastModifiedBy",
+        n."LastModifiedAt",
+        n."Platform",
+        n."Company",
         /*
          * =====================================================
          * EMBEDDING SCORE
          *
          * 70% título
          * 30% descrição
+         * (NULL de embedding → 0, como na query anterior)
          * =====================================================
          */
         (
             COALESCE(
                 (
                     1 - (
-                        jb."TitleEmbedding"
+                        n."TitleEmbedding"
                         <=>
-                        jb."SearchQueryEmbedding"
+                        sq."SearchQueryEmbedding"
                     )
                 ) * 0.70,
                 0
@@ -83,9 +217,9 @@ jobs_scored AS (
             COALESCE(
                 (
                     1 - (
-                        jb."DescriptionEmbedding"
+                        n."DescriptionEmbedding"
                         <=>
-                        jb."SearchQueryEmbedding"
+                        sq."SearchQueryEmbedding"
                     )
                 ) * 0.30,
                 0
@@ -97,6 +231,9 @@ jobs_scored AS (
          *
          * Keywords no título têm muito mais peso
          * que keywords apenas na descrição.
+         * Phrase match via tsvector pré-computado (title_tsv/desc_tsv);
+         * só phraseto_tsquery(keyword) é reavaliado por keyword — barato,
+         * pois a keyword é curta.
          * =====================================================
          */
         COALESCE(
@@ -108,12 +245,7 @@ jobs_scored AS (
                          * Match da frase no título
                          */
                         WHEN
-                            to_tsvector(
-                                'simple',
-                                unaccent(
-                                    COALESCE(jb."Title", '')
-                                )
-                            )
+                            n.title_tsv
                             @@
                             phraseto_tsquery(
                                 'simple',
@@ -125,12 +257,7 @@ jobs_scored AS (
                          * Match da frase na descrição
                          */
                         WHEN
-                            to_tsvector(
-                                'simple',
-                                unaccent(
-                                    COALESCE(jb."Description", '')
-                                )
-                            )
+                            n.desc_tsv
                             @@
                             phraseto_tsquery(
                                 'simple',
@@ -143,7 +270,7 @@ jobs_scored AS (
                     END
                 )
 
-                FROM unnest(jb."Keywords") AS keyword
+                FROM unnest(sq."Keywords") AS keyword
             ),
             0
         )::double precision AS keyword_score,
@@ -162,12 +289,7 @@ jobs_scored AS (
                          * Nível no título
                          */
                         WHEN
-                            to_tsvector(
-                                'simple',
-                                unaccent(
-                                    COALESCE(jb."Title", '')
-                                )
-                            )
+                            n.title_tsv
                             @@
                             phraseto_tsquery(
                                 'simple',
@@ -178,12 +300,7 @@ jobs_scored AS (
                          * Nível na descrição
                          */
                         WHEN
-                            to_tsvector(
-                                'simple',
-                                unaccent(
-                                    COALESCE(jb."Description", '')
-                                )
-                            )
+                            n.desc_tsv
                             @@
                             phraseto_tsquery(
                                 'simple',
@@ -193,15 +310,29 @@ jobs_scored AS (
                         ELSE 0.0
                     END
                 )
-                FROM unnest(jb."Levels") AS level
+                FROM unnest(sq."Levels") AS level
             ),
             0
         )::double precision AS level_score
-    FROM jobs_base jb
+    FROM jobs_normalized n
+    CROSS JOIN search_config sq
 ),
 final_jobs AS (
     SELECT
-        *,
+        s."Id",
+        s."PlataformJobId",
+        s."Title",
+        s."Description",
+        s."Url",
+        s."IsApplied",
+        s."Status",
+        s."Active",
+        s."CreatedBy",
+        s."CreatedAt",
+        s."LastModifiedBy",
+        s."LastModifiedAt",
+        s."Platform",
+        s."Company",
         /*
          * =====================================================
          * FINAL SCORE
@@ -212,22 +343,37 @@ final_jobs AS (
          * =====================================================
          */
         (
-            embedding_similarity * 0.70
+            s.embedding_similarity * 0.70
             +
-            keyword_score * 0.20
+            s.keyword_score * 0.20
             +
-            level_score * 0.10
+            s.level_score * 0.10
         )::double precision AS similarity
-    FROM jobs_scored
+    FROM jobs_scored s
 )
-SELECT *
-FROM final_jobs
+SELECT
+    f."Id",
+    f."PlataformJobId",
+    f."Title",
+    f."Description",
+    f."Url",
+    f."IsApplied",
+    f."Status",
+    f."Active",
+    f."CreatedBy",
+    f."CreatedAt",
+    f."LastModifiedBy",
+    f."LastModifiedAt",
+    f."Platform",
+    f."Company",
+    f."similarity"
+FROM final_jobs f
 WHERE (
     sqlc.narg('cursor_similarity')::float IS NULL
     OR (
-        similarity,
-        "CreatedAt",
-        "Id"
+        f."similarity",
+        f."CreatedAt",
+        f."Id"
     )
     <
     (
@@ -238,19 +384,19 @@ WHERE (
 )
 AND (
     sqlc.narg('min_similarity')::float IS NULL
-    OR similarity >= sqlc.narg('min_similarity')::float
+    OR f."similarity" >= sqlc.narg('min_similarity')::float
 )
 AND NOT EXISTS (
     SELECT 1
     FROM "JobEvaluations" je
     WHERE je."UserId" = $1
-      AND je."JobId" = final_jobs."Id"
+      AND je."JobId" = f."Id"
       AND je."Liked" = false
 )
 ORDER BY
-    similarity DESC,
-    "CreatedAt" DESC,
-    "Id" DESC
+    f."similarity" DESC,
+    f."CreatedAt" DESC,
+    f."Id" DESC
 LIMIT $2;
 
 -- name: GetJobsWithoutEmbeddings :many
@@ -279,6 +425,7 @@ SELECT "Id",
     "Active" 
 FROM "Jobs" 
 WHERE "Id" = $1;
+
 
 -- name: ExistsJobEvaluation :one
 SELECT EXISTS (

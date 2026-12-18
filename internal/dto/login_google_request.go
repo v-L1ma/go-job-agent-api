@@ -1,5 +1,5 @@
 package dto
 
 type LoginGoogleRequest struct {
-	IDToken string `json:"idToken"`
+	IDToken string `json:"idToken" validate:"required"`
 }

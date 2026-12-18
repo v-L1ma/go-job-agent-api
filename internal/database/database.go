@@ -4,7 +4,7 @@ import (
 	"context"
 	"log"
 
-	sqlc "job-agent-api/internal/queries"
+	sqlc "job-agent-api/internal/database/queries"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -17,6 +17,13 @@ type Database struct {
 
 func (db *Database) Begin(ctx context.Context) (pgx.Tx, error) {
 	return db.Pool.Begin(ctx)
+}
+
+// WithTx runs fn with queries bound to the same transaction until commit or rollback.
+func WithTx(ctx context.Context, db interface {
+	Begin(context.Context) (pgx.Tx, error)
+}, fn func(*sqlc.Queries) error) error {
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return fn(sqlc.New(tx)) })
 }
 
 func NewDatabase(connStr string) *Database {

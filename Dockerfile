@@ -7,7 +7,7 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -o /app/job-agent-api ./cmd/main.go
+RUN CGO_ENABLED=0 GOOS=linux go build -o /app/job-agent-api ./cmd/api
 
 FROM alpine:3.21
 

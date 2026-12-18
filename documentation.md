@@ -1,5 +1,35 @@
 # API - Go Job Agent
 
+## Extração de vagas por URL
+
+A API expõe `POST /api/v1/extract` (sem autenticação). A rota extrai e devolve os dados; não persiste vagas, não altera a listagem e não chama modelos de IA. O fluxo não depende da [CLI de referência](poc-references/README.md), de um navegador local ou dos arquivos da POC.
+
+**Requisição:** `Content-Type: application/json`, corpo `{"url":"https://example.com/jobs/123"}` (até 8 KiB). Não informe links privados nem URLs com segredos.
+
+- **`200 OK`** com `status == "success"` e `quality.sufficient == true`: `{ "ai_context": { ... } }`, contendo somente os campos da vaga sanitizados e normalizados para consumo por IA. Extrações parciais, bloqueios ou falhas mantêm o resultado de diagnóstico atual; mensagens brutas de transporte e do provedor são substituídas por mensagens públicas.
+- **`400` / `413`**: JSON ou URL inválida / corpo acima do limite.
+- **`429`**: até 3 extrações simultâneas e 12 extrações admitidas por minuto, por instância da API.
+- **`502` / `503`**: falha de aquisição, timeout global ou falha ao preparar o contexto (com mensagem pública) / serviço de extração não configurado.
+
+**Logs de investigação:** o resultado no formato anterior (`job`, `quality`, `diagnostics`, `attempts` e demais metadados) é registrado no nível `INFO`, no campo estruturado `resultado`, antes da conversão para `ai_context`. Erros de transporte e do provedor permanecem sanitizados. Esses logs incluem o conteúdo extraído da vaga; restrinja acesso e retenção e não envie URLs privadas ou com segredos.
+
+**Aquisição:** HTTP direto primeiro. Com `JINA_ENABLED=true`, o motor pode enviar a URL a um terceiro para renderização quando o HTTP direto não fornecer dados suficientes. CAPTCHAs, login obrigatório e bloqueios explícitos interrompem o fluxo. O serviço não encaminha destinos reconhecidos como privados nem parâmetros de credencial reconhecidos. A rede e os redirecionamentos executados dentro do provedor são responsabilidade dele; habilite a opção apenas para provedores de confiança.
+
+| Variável | Padrão | Uso |
+|----------|--------|-----|
+| `JINA_ENABLED` | `false` | Habilita a renderização remota. |
+| `JINA_BASE_URL` | `https://r.jina.ai` | Origem HTTPS do provedor. |
+| `JINA_API_KEY` | vazia | Chave opcional do provedor. |
+| `JINA_FORMAT` | `all` | `all` tenta Markdown, HTML e texto nessa ordem; `markdown`, `html` ou `text` restringe o fallback. |
+| `JINA_NO_CACHE` | `false` | Envia `X-No-Cache: true` ao provedor. Não há cache local de vagas. |
+
+O motor mantém os limites da POC: 180 s no pipeline, 45 s por estratégia e 5 MiB por resposta de aquisição. Registra status, estratégia, duração e campos ausentes sem registrar a URL de origem nem o documento. Não há garantia de extração para todos os sites.
+
+
+### Compatibilidade com o portal (inspeção somente leitura)
+
+O CV permanece síncrono: `POST /api/v1/jobs/{jobId}/cv` retorna `application/pdf` e mantém o limite diário atual. Não existem neste backend polling, `/resumes/*` ou resposta assíncrona.
+
 Base URL: `http://localhost:1323/api/v1`
 
 ## Autenticação
@@ -29,6 +59,7 @@ O token JWT é obtido via `POST /login` ou `POST /register` e expira em **15 hor
 | POST | `/forgot-password` | Solicitar link de recuperação de senha (enviado por e-mail) |
 | POST | `/reset-password` | Executar reset de senha com o token do e-mail |
 | GET | `/plans` | Listar planos de assinatura |
+| POST | `/extract` | Extrair dados de uma vaga pela URL (sem persistência) |
 | POST | `/webhook/stripe` | Webhook do Stripe (validado por `Stripe-Signature`) |
 | POST | `/cv-analysis/public` | Análise de currículo por IA (score + melhorias) — teste público, sem persistência, rate limit de 5/h por IP |
 | POST | `/cv-analysis/public/improved-cv` | PDF do currículo melhorado a partir da análise pública — sem persistência, rate limit próprio de 5/h por IP |
@@ -37,6 +68,7 @@ O token JWT é obtido via `POST /login` ou `POST /register` e expira em **15 hor
 
 | Método | Rota | Descrição |
 |--------|------|-----------|
+
 | GET | `/jobs` | Listar vagas (paginação por cursor + filtros) |
 | GET | `/jobs/:jobId` | Detalhes de uma vaga |
 | POST | `/jobs/:jobId/rate` | Avaliar uma vaga |
@@ -1413,6 +1445,15 @@ Retorna as preferências de busca do usuário.
 
 ---
 
+### GET `/search-query`
+
+Retorna a consulta de vagas associada ao usuário autenticado (JWT Bearer). Não recebe parâmetros.
+
+- `200 OK`: `message` e `data` com `Id`, `Query`, `Keywords`, `NormalizedHash` e `Levels`.
+- `404 Not Found`: `{"error":"Search query não encontrada."}` quando a consulta não é encontrada.
+
+---
+
 ### PUT `/change-password`
 
 Altera a senha do usuário autenticado.
@@ -2630,7 +2671,7 @@ Histórico de assinaturas de um usuário, ordenado por `createdAt` **DESC**. **S
 
 ## Serviço de E-mail
 
-O envio é feito pelo Resend (`internal/services/email.go`) através da
+O envio é feito pelo Resend (`internal/mailing/email.go`) através da
 interface `Emailer`:
 
 ```go
@@ -2659,7 +2700,7 @@ type Emailer interface {
 
 - **RequestLogger** — Loga todas as requisições
 - **Recover** — Recupera de panics
-- **CORS** — Configurável via `CORS_ORIGINS` (padrão: `http://localhost:3000`)
+- **CORS** — `CORS_ORIGINS` allowlist separada por vírgulas; padrão inclui `https://trampo.click`, `https://www.trampo.click`, `https://cv.trampo.click`, `http://localhost:3000` e `http://localhost:3001`. Credenciais CORS estão desabilitadas; autenticação usa Bearer JWT.
 
 ## Códigos de Erro Comuns
 
@@ -2686,7 +2727,7 @@ type Emailer interface {
 | `DB_NAME` | `bookstoreDB` | Nome do banco |
 | `DB_SSLMODE` | `disable` | Modo SSL da conexão PostgreSQL (ex.: `disable`, `require`) |
 | `JWT_SECRET` | - | Chave secreta para assinar tokens JWT |
-| `CORS_ORIGINS` | `http://localhost:3000` | Origens permitidas (separadas por vírgula) |
+| `CORS_ORIGINS` | `https://trampo.click,https://www.trampo.click,https://cv.trampo.click,http://localhost:3000,http://localhost:3001` | Allowlist explícita separada por vírgulas; sem wildcard e sem credenciais CORS |
 | `GEMINI_API_KEY` | - | Chave da API Google Gemini |
 | `STRIPE_SECRET_KEY` | - | Chave secreta da API Stripe (fallback: `STRIPE_API_KEY`) |
 | `STRIPE_API_KEY` | - | Chave secreta da API Stripe usada quando `STRIPE_SECRET_KEY` não está definida (nome antigo, mantido por compatibilidade) |
@@ -2694,6 +2735,6 @@ type Emailer interface {
 | `STRIPE_PRICE_ID` | - | Price ID consumido pelo **frontend** no checkout (o backend não lê esta variável) |
 | `SCRAPPER_URL` | - | URL do serviço externo de scraping |
 | `FRONTEND_URL` | `http://localhost:3000` | Base do frontend usada para montar links: `{FRONTEND_URL}/reset-password?token=...` e `{FRONTEND_URL}/verify-email?token=...` (e-mails), `return_url`/`cancel_url` do checkout (`/checkout/success?session_id={CHECKOUT_SESSION_ID}` e `/checkout/cancel`) e `return_url` do Billing Portal (`/perfil`) |
-| `RESEND_API_KEY` | - | Chave da API Resend, usada pelo serviço de e-mail (`internal/services/email.go`). **Obrigatória**: sem ela o servidor encerra no boot (`log.Fatal`) |
+| `RESEND_API_KEY` | - | Chave da API Resend, usada pelo serviço de e-mail (`internal/mailing/email.go`). **Obrigatória**: sem ela o servidor encerra no boot (`log.Fatal`) |
 | `EMAIL_FROM` | `Acme <onboarding@resend.dev>` | Remetente usado por `Emailer.Send()` (HTML puro). Os templates (`SendWithTemplate`) usam `Contato <contato@trampo.click>` fixo |
 | `GOOGLE_CLIENT_ID` | - | Audience esperada do ID Token em `POST /login/google` |

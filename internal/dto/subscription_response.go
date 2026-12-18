@@ -1,7 +1,7 @@
 package dto
 
 import (
-	sqlc "job-agent-api/internal/queries"
+	sqlc "job-agent-api/internal/database/queries"
 )
 
 type MySubscriptionResponse struct {

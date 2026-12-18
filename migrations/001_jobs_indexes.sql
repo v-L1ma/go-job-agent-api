@@ -1,0 +1,37 @@
+-- =====================================================================
+-- 001 — Índices para a listagem de vagas (GET /jobs)
+--
+-- Espelha os CREATE INDEX adicionados ao final de internal/database/schema.sql.
+-- O schema.sql é a fonte de verdade para o sqlc e para ambientes novos; este
+-- arquivo existe para aplicação MANUAL no banco vivo (Supabase), onde o
+-- schema.sql não é executado por ferramenta de migrations (não há tool de
+-- migrations no projeto).
+--
+-- POR QUE NÃO HÁ ÍNDICE HNSW/IVFFLAT AQUI (neste arquivo nem no schema.sql):
+-- O pgvector limita índices HNSW e IVFFlat a no máximo 2000 dimensões
+-- (erro 54000: "column cannot have more than 2000 dimensions for hnsw
+-- index"). Os embeddings do Gemini (gemini-embedding-001 /
+-- gemini-embedding-2) são gravados com 3072 dimensões — o default da API,
+-- ver GenerateEmbeddings em internal/services/gemini.go (sem
+-- OutputDimensionality). Portanto "IX_Jobs_TitleEmbedding" e
+-- "IX_Jobs_DescriptionEmbedding" (USING hnsw) FALHAM sempre neste banco e
+-- foram removidos da migration.
+--
+-- Consequência aceita: a busca por proximidade de cosseno (`<=>`) na query
+-- GetJobs (CTE candidates, overfetch LIMIT 1000) roda com sequential scan.
+-- É aceitável: uma distância de cosseno por linha é barata perto do gargalo
+-- antigo de CPU (to_tsvector+unaccent re-feitos por keyword/level).
+--
+-- SE UM DIA os embeddings forem regerados com output_dimensionality <= 2000
+-- (ex.: 768), aí vale recriar os HNSW — ATENÇÃO: trocar a dimensionalidade
+-- exige re-sincronizar TODOS os embeddings (Jobs.Title/Description e
+-- SearchQueries.SearchQueryEmbedding), pois o pgvector rejeita comparação
+-- (`<=>`) entre vetores de dimensões diferentes. Não crie o índice em
+-- colunas parcialmente migradas.
+--
+-- Idempotente (IF NOT EXISTS) — rodar mais de uma vez é seguro.
+-- =====================================================================
+
+-- Filtro exato de platform da listagem; também ajuda o planner no
+-- DISTINCT ON ("Platform","PlataformJobId") do dedupe interno da query.
+CREATE INDEX IF NOT EXISTS "IX_Jobs_Platform" ON public."Jobs" USING btree ("Platform");

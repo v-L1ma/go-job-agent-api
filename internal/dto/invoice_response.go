@@ -3,7 +3,7 @@ package dto
 import (
 	"time"
 
-	sqlc "job-agent-api/internal/queries"
+	sqlc "job-agent-api/internal/database/queries"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
